@@ -2,7 +2,8 @@
 title: Dependency Lock File
 description: >-
   OpenTofu uses the dependency lock file .terraform.lock.hcl to track and select
-  provider versions. Learn about dependency installation and lock file changes.
+  provider and registry module versions. Learn about dependency installation and
+  lock file changes.
 ---
 
 # Dependency Lock File
@@ -28,11 +29,11 @@ but after selecting a specific version of each dependency OpenTofu remembers
 the decisions it made in a _dependency lock file_ so that it can (by default)
 make the same decisions again in future.
 
-At present, the dependency lock file tracks only _provider_ dependencies.
-OpenTofu does not remember version selections for remote modules, and so
-OpenTofu will always select the newest available module version that meets
-the specified version constraints. You can use an _exact_ version constraint
-to ensure that OpenTofu will always select the same module version.
+The dependency lock file tracks _provider_ dependencies and _modules installed
+from a module registry_. OpenTofu does not yet remember version selections for
+modules from other sources, such as Git repositories or archive URLs, nor for
+local modules. For those, use a source address that identifies exactly one
+version, such as a Git commit ID in the `ref` argument.
 
 ## Lock File Location
 
@@ -141,6 +142,51 @@ There are two special considerations with the "trust on first use" model:
   which will then allow future calls to `tofu init` to verify that the
   packages available in your chosen mirror match the official packages from
   the provider's origin registry.
+
+## Module Dependencies
+
+For each `module` block that installs a module from a
+[module registry](../../language/modules/sources.mdx#module-registry), the lock
+file has a `module` block labeled with the path of module call names from the
+root module, such as `network.flow_logs` for a call named `flow_logs` inside the
+module called `network`:
+
+```hcl
+module "network" {
+  source      = "registry.opentofu.org/terraform-aws-modules/vpc/aws"
+  constraints = "~> 5.0"
+  version     = "5.8.1"
+  hashes = [
+    "h1:ujEhgDk7j8Zmr3pCZXA512s82EcckDyslsMqInlUGNk=",
+  ]
+}
+```
+
+- `source` is the module source address, with the registry hostname written out.
+- `version` is the exact version that `tofu init` selected.
+- `constraints` is the `version` argument of the module call when the version was
+  selected, and is only there so that changes to it are easy to understand in a
+  diff of the lock file.
+- `hashes` are checksums of the module package, using the same `h1:` scheme as
+  for providers. They cover every file in the package except the `.git` and `.hg`
+  directories at its top level, whose content differs between downloads of the
+  same revision.
+
+`tofu init` installs exactly the locked version of a module, and it will not
+install a package whose checksum is not recorded in the lock file. If a registry
+serves different content for a version than it did when the version was locked,
+for example because a Git tag was moved, `tofu init` reports an error. Use
+`tofu init -upgrade` if you trust the new content, which selects the newest
+version allowed by the current constraints for providers and modules alike and
+records its checksum.
+
+If a module call has no entry yet, `tofu init` selects a version, installs it
+and records it. A module that was installed by an earlier version of OpenTofu
+has no entry either, so `tofu init` installs it again once in order to record
+it, which needs access to the registry. The `-lockfile=readonly` option makes
+`tofu init` fail instead of adding or changing any entry. Other commands, such
+as `tofu plan`, report an entry that contradicts the installed module or the
+configuration and ask you to run `tofu init`.
 
 ## Understanding Lock File Changes
 

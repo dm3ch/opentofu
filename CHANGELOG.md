@@ -30,6 +30,7 @@ ENHANCEMENTS:
 - `override_data`/`override_resource` blocks may override non-computed fields in tofu test. ([#4777](https://github.com/opentofu/opentofu/pull/4777))
 - `tofu version` now includes the list of modules and their versions. ([#3270](https://github.com/opentofu/opentofu/issues/3270))
 - Large multiline string diffing in the UI is now much more efficient. ([#4906](https://github.com/opentofu/opentofu/pull/4906))
+- `tofu init` and `tofu get` now record the selected version and a checksum of every module installed from a module registry in the dependency lock file, and verify them on later installations, so that the same module content is installed on every machine until you run `tofu init -upgrade`. Commands such as `tofu plan` report a lock entry that contradicts the installed module. Modules that were installed without a lock entry are installed again once so that they can be recorded. Modules from other source types are not locked yet. ([#586](https://github.com/opentofu/opentofu/issues/586))
 
 BUG FIXES:
 

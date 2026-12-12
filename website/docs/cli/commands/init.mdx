@@ -149,6 +149,12 @@ any modules that were added to configuration since the last init, but will not
 change any already-installed modules. Use `-upgrade` to override this behavior,
 updating all modules to the latest available source code.
 
+Modules installed from a module registry are also recorded in the
+[dependency lock file](../../language/files/dependency-lock.mdx#module-dependencies),
+so a later `tofu init`, for example on a different computer, installs the same
+version and checks that the package has the same checksum. `-upgrade` selects
+new versions of these modules and records them.
+
 To skip child module installation, use `-get=false`. Note that some other init
 steps can complete only when the module tree is complete, so it's recommended
 to use this flag only when the working directory was already previously
