@@ -252,7 +252,11 @@ func (m *Meta) loadHCLFile(filename string) (hcl.Body, tfdiags.Diagnostics) {
 // can then be relayed to the end-user. The uiModuleInstallHooks type in
 // this package has a reasonable implementation for displaying notifications
 // via a provided cli.Ui.
-func (m *Meta) installModules(ctx context.Context, rootDir, testsDir string, upgrade, installErrsOnly bool, hooks initwd.ModuleInstallHooks, view views.Basic) (abort bool, diags tfdiags.Diagnostics) {
+//
+// Modules installed from a module registry are also recorded in, and checked
+// against, the dependency lock file. If lockfileMode is "readonly" then the
+// lock file is not allowed to change.
+func (m *Meta) installModules(ctx context.Context, rootDir, testsDir string, upgrade, installErrsOnly bool, lockfileMode string, hooks initwd.ModuleInstallHooks, view views.Basic) (abort bool, diags tfdiags.Diagnostics) {
 	rootDir = m.WorkingDir.NormalizePath(rootDir)
 
 	err := os.MkdirAll(m.WorkingDir.ModulesDir(), os.ModePerm)
@@ -284,6 +288,14 @@ func (m *Meta) installModules(ctx context.Context, rootDir, testsDir string, upg
 		inst.ConfigInstance = m.StaticConfigInstance
 	}
 
+	locks, lockDiags := m.lockedDependencies()
+	diags = diags.Append(lockDiags)
+	if diags.HasErrors() {
+		return true, diags
+	}
+	locksBefore := locks.DeepCopy()
+	inst.SetLocks(locks, lockfileMode == "readonly")
+
 	call, vDiags := m.rootModuleCall(ctx, rootDir)
 	diags = diags.Append(vDiags)
 	if diags.HasErrors() {
@@ -292,6 +304,14 @@ func (m *Meta) installModules(ctx context.Context, rootDir, testsDir string, upg
 
 	_, moreDiags := inst.InstallModules(ctx, rootDir, testsDir, upgrade, installErrsOnly, hooks, call)
 	diags = diags.Append(moreDiags)
+
+	if !moreDiags.HasErrors() && !locks.Equal(locksBefore) {
+		// The module locks are saved here, before providers are installed,
+		// so that a failure to install providers does not lose them. The
+		// provider installer loads the lock file again and keeps the module
+		// entries it finds there.
+		diags = diags.Append(m.replaceLockedDependencies(ctx, locks))
+	}
 
 	if ctx.Err() == context.Canceled {
 		diags = diags.Append(tfdiags.Sourceless(

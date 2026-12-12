@@ -64,5 +64,5 @@ func (c GetCommand) Execute(args *arguments.Get, view views.Get) int {
 
 func getModules(ctx context.Context, m *Meta, path string, testsDir string, upgrade bool, view views.Get) (abort bool, diags tfdiags.Diagnostics) {
 	hooks := view.Hooks(true)
-	return m.installModules(ctx, path, testsDir, upgrade, true, hooks, view)
+	return m.installModules(ctx, path, testsDir, upgrade, true, "", hooks, view)
 }
