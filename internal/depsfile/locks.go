@@ -39,11 +39,9 @@ type Locks struct {
 	// settings, environment variables, or whatever similar sources.
 	overriddenProviders map[addrs.Provider]struct{}
 
-	// TODO: In future we'll also have module locks, but the design of that
-	// still needs some more work and we're deferring that to get the
-	// provider locking capability out sooner, because it's more common to
-	// directly depend on providers maintained outside your organization than
-	// modules maintained outside your organization.
+	// modules holds locks for registry module calls, keyed by module key.
+	// See module_locks.go.
+	modules map[string]*ModuleLock
 
 	// sources is a copy of the map of source buffers produced by the HCL
 	// parser during loading, which we retain only so that the caller can
@@ -184,9 +182,22 @@ func NewProviderLock(addr addrs.Provider, version getproviders.Version, constrai
 		panic(fmt.Sprintf("Locks.NewProviderLock with non-lockable provider %s", addr))
 	}
 
-	// Normalize the hashes into lexical order so that we can do straightforward
-	// equality tests between different locks for the same provider. The
-	// hashes are logically a set, so the given order is insignificant.
+	hashes = normalizeHashes(hashes)
+
+	return &ProviderLock{
+		addr:               addr,
+		version:            version,
+		versionConstraints: constraints,
+		hashes:             hashes,
+	}
+}
+
+// normalizeHashes sorts the given hashes into lexical order and removes
+// duplicates, so that we can do straightforward equality tests between locks.
+// The hashes are logically a set, so the given order is insignificant.
+//
+// The result shares the backing array of the argument.
+func normalizeHashes(hashes []getproviders.Hash) []getproviders.Hash {
 	sort.Slice(hashes, func(i, j int) bool {
 		return string(hashes[i]) < string(hashes[j])
 	})
@@ -207,13 +218,7 @@ func NewProviderLock(addr addrs.Provider, version getproviders.Version, constrai
 			prevHash = hash
 		}
 	}
-
-	return &ProviderLock{
-		addr:               addr,
-		version:            version,
-		versionConstraints: constraints,
-		hashes:             dedupeHashes,
-	}
+	return dedupeHashes
 }
 
 // ProviderIsLockable returns true if the given provider is eligible for
@@ -243,6 +248,9 @@ func (l *Locks) Sources() map[string][]byte {
 // explain what's changed between runs, and are never used as part of
 // dependency installation decisions.
 func (l *Locks) Equal(other *Locks) bool {
+	if !l.modulesEqual(other) {
+		return false
+	}
 	if len(l.providers) != len(other.providers) {
 		return false
 	}
@@ -379,6 +387,7 @@ func (l *Locks) DeepCopy() *Locks {
 		}
 		ret.SetProvider(addr, lock.version, lock.versionConstraints, hashes)
 	}
+	l.copyModulesInto(ret)
 	return ret
 }
 

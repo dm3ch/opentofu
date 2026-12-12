@@ -109,6 +109,57 @@ func TestLoadLocksFromFile(t *testing.T) {
 					t.Errorf("wrong number of providers %d; want %d", got, want)
 				}
 
+			case "valid-module-locks.hcl":
+				if got, want := len(locks.modules), 2; got != want {
+					t.Errorf("wrong number of modules %d; want %d", got, want)
+				}
+				if got, want := len(locks.providers), 1; got != want {
+					t.Errorf("wrong number of providers %d; want %d", got, want)
+				}
+
+				t.Run("version-only", func(t *testing.T) {
+					lock := locks.Module("version-only")
+					if lock == nil {
+						t.Fatal("missing module lock")
+					}
+					if got, want := lock.Source(), "registry.opentofu.org/example/one/aws"; got != want {
+						t.Errorf("wrong source\ngot:  %s\nwant: %s", got, want)
+					}
+					if got, want := lock.Version(), "1.0.0"; got != want {
+						t.Errorf("wrong version\ngot:  %s\nwant: %s", got, want)
+					}
+					if got := lock.Constraints(); got != "" {
+						t.Errorf("unexpected constraints %q", got)
+					}
+					if got := len(lock.AllHashes()); got != 0 {
+						t.Errorf("wrong number of hashes %d; want 0", got)
+					}
+				})
+
+				t.Run("all-the-things", func(t *testing.T) {
+					lock := locks.Module("nested.call")
+					if lock == nil {
+						t.Fatal("missing module lock")
+					}
+					if got, want := lock.Source(), "registry.opentofu.org/example/two/aws//modules/sub"; got != want {
+						t.Errorf("wrong source\ngot:  %s\nwant: %s", got, want)
+					}
+					if got, want := lock.Version(), "2.0.3"; got != want {
+						t.Errorf("wrong version\ngot:  %s\nwant: %s", got, want)
+					}
+					if got, want := lock.Constraints(), "~> 2.0"; got != want {
+						t.Errorf("wrong constraints\ngot:  %s\nwant: %s", got, want)
+					}
+					// Hashes are a set, so they're normalized to sorted order.
+					wantHashes := []getproviders.Hash{
+						getproviders.MustParseHash("test:placeholder-hash-1"),
+						getproviders.MustParseHash("test:placeholder-hash-2"),
+					}
+					if diff := cmp.Diff(wantHashes, lock.AllHashes()); diff != "" {
+						t.Errorf("wrong hashes\n%s", diff)
+					}
+				})
+
 			case "valid-provider-locks.hcl":
 				if got, want := len(locks.providers), 3; got != want {
 					t.Errorf("wrong number of providers %d; want %d", got, want)
@@ -225,6 +276,17 @@ func TestSaveLocksToFile(t *testing.T) {
 	locks.SetProvider(barProvider, oneDotTwo, pessimisticOneDotOh, nil)
 	locks.SetProvider(bazProvider, oneDotTwo, nil, nil)
 	locks.SetProvider(booProvider, oneDotTwo, abbreviatedOneDotTwo, nil)
+	locks.SetModule(
+		"network.flow_logs",
+		"registry.opentofu.org/test/flow-logs/aws",
+		"~> 2.0",
+		"2.0.3",
+		[]getproviders.Hash{
+			getproviders.MustParseHash("test:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+			getproviders.MustParseHash("test:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+		},
+	)
+	locks.SetModule("network", "registry.opentofu.org/test/network/aws", "", "5.8.1", nil)
 
 	dir := t.TempDir()
 
@@ -271,6 +333,21 @@ provider "registry.opentofu.org/test/foo" {
     "test:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "test:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "test:cccccccccccccccccccccccccccccccccccccccccccccccc",
+  ]
+}
+
+module "network" {
+  source  = "registry.opentofu.org/test/network/aws"
+  version = "5.8.1"
+}
+
+module "network.flow_logs" {
+  source      = "registry.opentofu.org/test/flow-logs/aws"
+  constraints = "~> 2.0"
+  version     = "2.0.3"
+  hashes = [
+    "test:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "test:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   ]
 }
 `

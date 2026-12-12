@@ -23,7 +23,6 @@ import (
 	"github.com/opentofu/opentofu/internal/tfdiags"
 	"github.com/opentofu/opentofu/internal/tracing"
 	"github.com/opentofu/opentofu/internal/tracing/traceattrs"
-	"github.com/opentofu/opentofu/version"
 )
 
 // LoadLocksFromFile reads locks from the given file, expecting it to be a
@@ -176,6 +175,8 @@ func SaveLocksToBytes(locks *Locks) ([]byte, tfdiags.Diagnostics) {
 		}
 	}
 
+	encodeModuleLocks(rootBody, locks)
+
 	return f.Bytes(), diags
 }
 
@@ -189,10 +190,6 @@ func decodeLocksFromHCL(locks *Locks, body hcl.Body) tfdiags.Diagnostics {
 				LabelNames: []string{"source_addr"},
 			},
 
-			// "module" is just a placeholder for future enhancement, so we
-			// can mostly-ignore the this block type we intend to add in
-			// future, but warn in case someone tries to use one e.g. if they
-			// downgraded to an earlier version of OpenTofu.
 			{
 				Type:       "module",
 				LabelNames: []string{"path"},
@@ -202,7 +199,6 @@ func decodeLocksFromHCL(locks *Locks, body hcl.Body) tfdiags.Diagnostics {
 	diags = diags.Append(hclDiags)
 
 	seenProviders := make(map[addrs.Provider]hcl.Range)
-	seenModule := false
 	for _, block := range content.Blocks {
 
 		switch block.Type {
@@ -225,19 +221,21 @@ func decodeLocksFromHCL(locks *Locks, body hcl.Body) tfdiags.Diagnostics {
 			seenProviders[lock.addr] = block.DefRange
 
 		case "module":
-			// We'll just take the first module block to use for a single warning,
-			// because that's sufficient to get the point across without swamping
-			// the output with warning noise.
-			if !seenModule {
-				currentVersion := version.SemVer.String()
+			lock, moreDiags := decodeModuleLockFromHCL(block)
+			diags = diags.Append(moreDiags)
+			if lock == nil {
+				continue
+			}
+			if locks.Module(lock.Key()) != nil {
 				diags = diags.Append(&hcl.Diagnostic{
-					Severity: hcl.DiagWarning,
-					Summary:  "Dependency locks for modules are not yet supported",
-					Detail:   fmt.Sprintf("OpenTofu v%s only supports dependency locks for providers, not for modules. This configuration may be intended for a later version of OpenTofu that also supports dependency locks for modules.", currentVersion),
+					Severity: hcl.DiagError,
+					Summary:  "Duplicate module lock",
+					Detail:   fmt.Sprintf("This lockfile already declared a lock for module %q.", lock.Key()),
 					Subject:  block.TypeRange.Ptr(),
 				})
-				seenModule = true
+				continue
 			}
+			locks.SetModule(lock.key, lock.source, lock.constraints, lock.version, lock.hashes)
 
 		default:
 			// Shouldn't get here because this should be exhaustive for
@@ -326,7 +324,7 @@ func decodeProviderLockFromHCL(block *hcl.Block) (*ProviderLock, tfdiags.Diagnos
 	ret.versionConstraints = constraints
 	diags = diags.Append(moreDiags)
 
-	hashes, moreDiags := decodeProviderHashesArgument(addr, content.Attributes["hashes"])
+	hashes, moreDiags := decodeHashesArgument("provider", content.Attributes["hashes"])
 	ret.hashes = hashes
 	diags = diags.Append(moreDiags)
 
@@ -416,7 +414,9 @@ func decodeProviderVersionConstraintsArgument(provider addrs.Provider, attr *hcl
 	return constraints, diags
 }
 
-func decodeProviderHashesArgument(provider addrs.Provider, attr *hcl.Attribute) ([]getproviders.Hash, tfdiags.Diagnostics) {
+// decodeHashesArgument decodes the "hashes" argument shared by provider and
+// module locks. kind is "provider" or "module" and is used in diagnostics.
+func decodeHashesArgument(kind string, attr *hcl.Attribute) ([]getproviders.Hash, tfdiags.Diagnostics) {
 	var diags tfdiags.Diagnostics
 	if attr == nil {
 		// It's okay to omit this argument.
@@ -436,7 +436,7 @@ func decodeProviderHashesArgument(provider addrs.Provider, attr *hcl.Attribute) 
 	if len(hashExprs) == 0 {
 		diags = diags.Append(&hcl.Diagnostic{
 			Severity: hcl.DiagError,
-			Summary:  "Invalid provider hash set",
+			Summary:  fmt.Sprintf("Invalid %s hash set", kind),
 			Detail:   "The \"hashes\" argument must either be omitted or contain at least one hash value.",
 			Subject:  expr.Range().Ptr(),
 		})
@@ -456,8 +456,8 @@ func decodeProviderHashesArgument(provider addrs.Provider, attr *hcl.Attribute) 
 		if err != nil {
 			diags = diags.Append(&hcl.Diagnostic{
 				Severity: hcl.DiagError,
-				Summary:  "Invalid provider hash string",
-				Detail:   fmt.Sprintf("Cannot interpret %q as a provider hash: %s.", raw, err),
+				Summary:  fmt.Sprintf("Invalid %s hash string", kind),
+				Detail:   fmt.Sprintf("Cannot interpret %q as a %s hash: %s.", raw, kind, err),
 				Subject:  expr.Range().Ptr(),
 			})
 			continue
