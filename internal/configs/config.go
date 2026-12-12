@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 
 	version "github.com/hashicorp/go-version"
 	"github.com/hashicorp/hcl/v2"
@@ -288,11 +289,61 @@ func (c *Config) VerifyDependencySelections(depLocks *depsfile.Locks) []error {
 		}
 	}
 
+	errs = append(errs, c.verifyModuleSelections(depLocks)...)
+
 	// Return multiple errors in an arbitrary-but-deterministic order.
 	sort.Slice(errs, func(i, j int) bool {
 		return errs[i].Error() < errs[j].Error()
 	})
 
+	return errs
+}
+
+// verifyModuleSelections is the part of VerifyDependencySelections that
+// checks the installed modules against the module locks in the dependency
+// lock file.
+//
+// Only module calls that have a lock entry are checked: the lock records what
+// "tofu init" selected, and this finds an entry which the installed module or
+// the configuration contradicts, such as after a teammate's change to the lock
+// file was pulled without running "tofu init" again. A call without an entry
+// is not an error, because that is the normal state of a configuration that
+// has not been initialized with a version of OpenTofu that locks modules, and
+// of any module that is not installed from a module registry.
+func (c *Config) verifyModuleSelections(depLocks *depsfile.Locks) []error {
+	if depLocks == nil {
+		return nil
+	}
+	var errs []error
+	c.DeepEach(func(cfg *Config) {
+		if cfg.Parent == nil {
+			return // the root module is not an installed module
+		}
+		if _, isRegistry := cfg.SourceAddr.(addrs.ModuleSourceRegistry); !isRegistry {
+			return
+		}
+		key := strings.Join(cfg.Path, ".")
+		lock := depLocks.Module(key)
+		if lock == nil {
+			return
+		}
+		if got := cfg.SourceAddr.String(); got != lock.Source() {
+			errs = append(errs, fmt.Errorf("module %s: the lock file records source %q but the configuration uses %q", key, lock.Source(), got))
+			return
+		}
+		locked, err := version.NewVersion(lock.Version())
+		if err != nil {
+			errs = append(errs, fmt.Errorf("module %s: the lock file records invalid version %q: %w", key, lock.Version(), err))
+			return
+		}
+		if call := cfg.Parent.Module.ModuleCalls[cfg.Path[len(cfg.Path)-1]]; call != nil && !call.Version.Check(locked) {
+			errs = append(errs, fmt.Errorf("module %s: locked version selection %s doesn't match the version constraints %q", key, lock.Version(), call.Version.String()))
+			return
+		}
+		if cfg.Version != nil && !cfg.Version.Equal(locked) {
+			errs = append(errs, fmt.Errorf("module %s: version %s is installed but the lock file selects %s", key, cfg.Version, lock.Version()))
+		}
+	})
 	return errs
 }
 

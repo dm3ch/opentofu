@@ -7,10 +7,12 @@ package command
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/opentofu/opentofu/internal/command/workdir"
 	"github.com/opentofu/opentofu/internal/getmodules"
 )
 
@@ -35,6 +37,34 @@ func TestGet(t *testing.T) {
 	output := getOutput.Stdout()
 	if !strings.Contains(output, "- foo in") {
 		t.Fatalf("doesn't look like get: %s", output)
+	}
+}
+
+// TestGet_dropsModuleLocksForRemovedModuleCalls checks that "tofu get" keeps
+// the module locks in the dependency lock file in step with the configuration,
+// as "tofu init" does.
+func TestGet_dropsModuleLocksForRemovedModuleCalls(t *testing.T) {
+	td := t.TempDir()
+	testCopyDir(t, testFixturePath("init-module-locks-stale"), td)
+	t.Chdir(td)
+
+	getView, getDone := testView(t)
+	meta := Meta{
+		testingOverrides: metaOverridesForProvider(testProvider()),
+		View:             getView,
+		WorkingDir:       workdir.NewDir("."),
+	}
+	code := RunCommander(t, GetCommander(), meta, nil)
+	getOutput := getDone(t)
+	if code != 0 {
+		t.Fatalf("bad: \n%s", getOutput.Stderr())
+	}
+	src, err := os.ReadFile(dependencyLockFilename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(src), `module "gone"`) {
+		t.Errorf("stale module lock was not removed:\n%s", src)
 	}
 }
 

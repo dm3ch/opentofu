@@ -3315,3 +3315,63 @@ func expectedPackageInstallPath(name, version string) string {
 		baseDir, fmt.Sprintf("registry.opentofu.org/hashicorp/%s/%s/%s", name, version, platform),
 	))
 }
+
+// TestInit_dropsModuleLocksForRemovedModuleCalls covers a configuration that
+// has no module calls left: "tofu init" returns early from module installation
+// in that case, so stale lock entries need explicit handling.
+func TestInit_dropsModuleLocksForRemovedModuleCalls(t *testing.T) {
+	td := t.TempDir()
+	testCopyDir(t, testFixturePath("init-module-locks-stale"), td)
+	t.Chdir(td)
+
+	view, done := testView(t)
+	meta := Meta{
+		WorkingDir:       workdir.NewDir("."),
+		testingOverrides: metaOverridesForProvider(testProvider()),
+		View:             view,
+	}
+	code := RunCommander(t, InitCommander(), meta, []string{"-backend=false"})
+	output := done(t)
+	if code != 0 {
+		t.Fatalf("bad: \n%s", output.Stderr())
+	}
+	src, err := os.ReadFile(dependencyLockFilename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(src), `module "gone"`) {
+		t.Errorf("stale module lock was not removed:\n%s", src)
+	}
+}
+
+func TestInit_readOnlyLockfileKeepsStaleModuleLocks(t *testing.T) {
+	td := t.TempDir()
+	testCopyDir(t, testFixturePath("init-module-locks-stale"), td)
+	t.Chdir(td)
+	before, err := os.ReadFile(dependencyLockFilename)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	view, done := testView(t)
+	meta := Meta{
+		WorkingDir:       workdir.NewDir("."),
+		testingOverrides: metaOverridesForProvider(testProvider()),
+		View:             view,
+	}
+	code := RunCommander(t, InitCommander(), meta, []string{"-backend=false", "-lockfile=readonly"})
+	output := done(t)
+	if code == 0 {
+		t.Fatalf("expected an error, got: \n%s", output.Stdout())
+	}
+	if !strings.Contains(output.Stderr(), "Module dependency lock file is read-only") {
+		t.Errorf("wrong error: \n%s", output.Stderr())
+	}
+	after, err := os.ReadFile(dependencyLockFilename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("read-only run must leave the lock file untouched:\n%s", after)
+	}
+}
