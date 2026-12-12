@@ -39,11 +39,9 @@ type Locks struct {
 	// settings, environment variables, or whatever similar sources.
 	overriddenProviders map[addrs.Provider]struct{}
 
-	// TODO: In future we'll also have module locks, but the design of that
-	// still needs some more work and we're deferring that to get the
-	// provider locking capability out sooner, because it's more common to
-	// directly depend on providers maintained outside your organization than
-	// modules maintained outside your organization.
+	// modules holds locks for registry module calls, keyed by module key.
+	// See module_locks.go.
+	modules map[string]*ModuleLock
 
 	// sources is a copy of the map of source buffers produced by the HCL
 	// parser during loading, which we retain only so that the caller can
@@ -243,6 +241,9 @@ func (l *Locks) Sources() map[string][]byte {
 // explain what's changed between runs, and are never used as part of
 // dependency installation decisions.
 func (l *Locks) Equal(other *Locks) bool {
+	if !l.ModuleLocksEqual(other) {
+		return false
+	}
 	if len(l.providers) != len(other.providers) {
 		return false
 	}
@@ -379,6 +380,7 @@ func (l *Locks) DeepCopy() *Locks {
 		}
 		ret.SetProvider(addr, lock.version, lock.versionConstraints, hashes)
 	}
+	l.copyModulesInto(ret)
 	return ret
 }
 

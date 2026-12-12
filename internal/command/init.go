@@ -176,7 +176,7 @@ To initialize the configuration already in this working directory, omit the
 			view.Diagnostics(diags)
 			return 1
 		}
-		modsOutput, modsAbort, modsDiags := c.getModules(ctx, path, args.TestsDirectory, rootModCheckExperiments, args.FlagUpgrade, view)
+		modsOutput, modsAbort, modsDiags := c.getModules(ctx, path, args.TestsDirectory, rootModCheckExperiments, args.FlagUpgrade, args.FlagLockfile, view)
 		diags = diags.Append(modsDiags)
 		if modsAbort || modsDiags.HasErrors() {
 			tracing.SetSpanError(span, modsDiags)
@@ -288,7 +288,7 @@ To initialize the configuration already in this working directory, omit the
 	}
 
 	if !symbolLibrariesEnabled && args.FlagGet {
-		modsOutput, modsAbort, modsDiags := c.getModules(ctx, path, args.TestsDirectory, rootModEarly, args.FlagUpgrade, view)
+		modsOutput, modsAbort, modsDiags := c.getModules(ctx, path, args.TestsDirectory, rootModEarly, args.FlagUpgrade, args.FlagLockfile, view)
 		diags = diags.Append(modsDiags)
 		if modsAbort || modsDiags.HasErrors() {
 			tracing.SetSpanError(span, modsDiags)
@@ -387,7 +387,27 @@ To initialize the configuration already in this working directory, omit the
 	return 0
 }
 
-func (c *InitCommand) getModules(ctx context.Context, path, testsDir string, earlyRoot *configs.Module, upgrade bool, view views.Init) (output bool, abort bool, diags tfdiags.Diagnostics) {
+// dropAllModuleLocks removes every module entry from the dependency lock file
+// for a configuration that has no module calls (PoC).
+func (c *InitCommand) dropAllModuleLocks(ctx context.Context, flagLockfile string) tfdiags.Diagnostics {
+	locks, diags := c.lockedDependencies()
+	if diags.HasErrors() || len(locks.AllModules()) == 0 {
+		return diags
+	}
+	if flagLockfile == "readonly" {
+		return diags.Append(tfdiags.Sourceless(
+			tfdiags.Error,
+			"Module dependency lock file is read-only",
+			"The lock file has entries for modules that are no longer in the configuration, but the lock file is read-only. Run \"tofu init\" without the \"-lockfile=readonly\" flag to remove them.",
+		))
+	}
+	for key := range locks.AllModules() {
+		locks.RemoveModule(key)
+	}
+	return diags.Append(c.replaceLockedDependencies(ctx, locks))
+}
+
+func (c *InitCommand) getModules(ctx context.Context, path, testsDir string, earlyRoot *configs.Module, upgrade bool, flagLockfile string, view views.Init) (output bool, abort bool, diags tfdiags.Diagnostics) {
 	testModules := false // We can also have modules buried in test files.
 	for _, file := range earlyRoot.Tests {
 		for _, run := range file.Runs {
@@ -398,8 +418,10 @@ func (c *InitCommand) getModules(ctx context.Context, path, testsDir string, ear
 	}
 
 	if len(earlyRoot.ModuleCalls) == 0 && len(earlyRoot.SymbolCalls) == 0 && !testModules {
-		// Nothing to do
-		return false, false, nil
+		// Nothing to install, but there may be module lock entries left over
+		// from calls that have since been removed.
+		dropDiags := c.dropAllModuleLocks(ctx, flagLockfile)
+		return false, dropDiags.HasErrors(), dropDiags
 	}
 
 	ctx, span := tracing.Tracer().Start(ctx, "Get Modules", tracing.SpanAttributes(
@@ -411,8 +433,25 @@ func (c *InitCommand) getModules(ctx context.Context, path, testsDir string, ear
 
 	hooks := view.Hooks(true)
 
+	// PoC: load the dependency locks so that registry modules are locked.
+	locks, lockDiags := c.lockedDependencies()
+	diags = diags.Append(lockDiags)
+	if lockDiags.HasErrors() {
+		return true, true, diags
+	}
+	locksBefore := locks.DeepCopy()
+	c.moduleLocks = locks
+	c.moduleLocksReadOnly = flagLockfile == "readonly"
+
 	installAbort, installDiags := c.installModules(ctx, path, testsDir, upgrade, false, hooks, view)
 	diags = diags.Append(installDiags)
+	c.moduleLocks = nil
+
+	if !installDiags.HasErrors() && !locks.ModuleLocksEqual(locksBefore) {
+		// Save right away, so that the provider installation step, which
+		// reloads the lock file and preserves module entries, sees them.
+		diags = diags.Append(c.replaceLockedDependencies(ctx, locks))
+	}
 
 	// At this point, installModules may have generated error diags or been
 	// aborted by SIGINT. In any case we continue and the manifest as best

@@ -127,6 +127,39 @@ type reusingGetter struct {
 
 	previousInstalls   map[string]string // initialized on first install request
 	previousInstallsMu sync.Mutex        // must hold while interacting with previousInstalls
+
+	// fetchedHashes caches the hash of each package as it was originally
+	// fetched (see fetchedPackageHash). Guarded by previousInstallsMu.
+	fetchedHashes map[string]string
+}
+
+// fetchedPackageHash returns the hash of the package at packageAddr as it
+// was originally fetched, even if the caller's own directory is a later copy.
+//
+// Later installs of an already-fetched package are made with copy.CopyDir,
+// which skips every "dot file" and dot directory, so the content of those
+// copies differs from the original. Hashing the original directory gives the
+// same answer for every module call into the package regardless of the order
+// in which calls were installed.
+func (g *reusingGetter) fetchedPackageHash(packageAddr string) (string, error) {
+	g.previousInstallsMu.Lock()
+	defer g.previousInstallsMu.Unlock()
+	if h, ok := g.fetchedHashes[packageAddr]; ok {
+		return h, nil
+	}
+	dir, ok := g.previousInstalls[packageAddr]
+	if !ok {
+		return "", fmt.Errorf("package %q has not been fetched", packageAddr)
+	}
+	h, err := PackageHash(dir)
+	if err != nil {
+		return "", err
+	}
+	if g.fetchedHashes == nil {
+		g.fetchedHashes = make(map[string]string)
+	}
+	g.fetchedHashes[packageAddr] = h
+	return h, nil
 }
 
 func newReusingGetter(getters map[string]getter.Getter) *reusingGetter {

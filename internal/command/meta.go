@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/opentofu/opentofu/internal/depsfile"
 	"log"
 	"os"
 	"path/filepath"
@@ -46,6 +47,11 @@ import (
 
 // Meta are the meta-options that are available on all or most commands.
 type Meta struct {
+	// PoC: when non-nil, module installation consults and updates these
+	// dependency locks. Set by "tofu init" only.
+	moduleLocks         *depsfile.Locks
+	moduleLocksReadOnly bool
+
 	// The exported fields below should be set by anyone using a
 	// command with a Meta field. These are expected to be set externally
 	// (not from within the command itself).

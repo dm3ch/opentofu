@@ -24,6 +24,7 @@ import (
 	"github.com/opentofu/opentofu/internal/addrs"
 	"github.com/opentofu/opentofu/internal/configs"
 	"github.com/opentofu/opentofu/internal/configs/configload"
+	"github.com/opentofu/opentofu/internal/depsfile"
 	"github.com/opentofu/opentofu/internal/getmodules"
 	"github.com/opentofu/opentofu/internal/lang/eval"
 	"github.com/opentofu/opentofu/internal/modsdir"
@@ -32,6 +33,7 @@ import (
 	"github.com/opentofu/opentofu/internal/tfdiags"
 	"github.com/opentofu/opentofu/internal/tracing"
 	"github.com/opentofu/opentofu/internal/tracing/traceattrs"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type ModuleInstaller struct {
@@ -49,6 +51,12 @@ type ModuleInstaller struct {
 	registryPackageSources map[moduleVersion]registry.PackageLocation
 
 	ConfigInstance func(ctx context.Context, root *configs.Module, modules eval.ExternalModules) (*eval.ConfigInstance, tfdiags.Diagnostics)
+
+	// PoC: dependency locks for registry modules. See module_locks.go.
+	locks         *depsfile.Locks
+	locksReadOnly bool
+	upgrading     bool
+	lockSeen      map[string]struct{}
 }
 
 type moduleVersion struct {
@@ -188,10 +196,13 @@ func (i *ModuleInstaller) InstallModules(ctx context.Context, rootDir, testsDir 
 		Dir: rootDir,
 	}
 	walker := i.moduleInstallWalker(ctx, manifest, upgrade, hooks, fetcher)
+	i.upgrading = upgrade
+	i.lockSeen = make(map[string]struct{})
 
 	if i.ConfigInstance != nil {
 		cfg, instDiags := i.installDescendentModulesNewRuntime(ctx, rootDir, manifest, walker, installErrsOnly)
 		diags = append(diags, instDiags...)
+		diags = diags.Append(i.pruneModuleLocks(diags))
 
 		return cfg, diags
 	} else {
@@ -200,6 +211,7 @@ func (i *ModuleInstaller) InstallModules(ctx context.Context, rootDir, testsDir 
 
 		cfg, instDiags := i.installDescendentModules(ctx, rootMod, call, manifest, walker, installErrsOnly)
 		diags = append(diags, instDiags...)
+		diags = diags.Append(i.pruneModuleLocks(diags))
 
 		return cfg, diags
 	}
@@ -235,6 +247,9 @@ func (i *ModuleInstaller) moduleInstallWalker(_ context.Context, manifest modsdi
 
 			key := manifest.ModuleKey(req.Path)
 			instPath := i.packageInstallPath(req.Path)
+			if _, isRegistry := req.SourceAddr.(addrs.ModuleSourceRegistry); isRegistry && i.locks != nil {
+				i.lockSeen[key] = struct{}{}
+			}
 
 			ctx, span := tracing.Tracer().Start(ctx,
 				fmt.Sprintf("Install Module %q", req.Name),
@@ -268,6 +283,19 @@ func (i *ModuleInstaller) moduleInstallWalker(_ context.Context, manifest modsdi
 					log.Printf("[TRACE] ModuleInstaller: %s version %s no longer compatible with constraints %s", key, record.Version, req.VersionConstraint.String())
 					span.AddEvent("Module version constraint changed")
 					replace = true
+				}
+			}
+
+			// PoC: with module locking active, a registry module whose lock
+			// entry is missing or inconsistent with both the configuration
+			// and the manifest is re-installed so that it gets (re)recorded.
+			// We never trust a directory of unknown origin.
+			if !replace && i.locks != nil {
+				if _, isRegistry := req.SourceAddr.(addrs.ModuleSourceRegistry); isRegistry {
+					if why := i.lockInconsistency(key, req, manifest[key]); why != "" {
+						log.Printf("[TRACE] ModuleInstaller: %s must be reinstalled for locking: %s", key, why)
+						replace = true
+					}
 				}
 			}
 
@@ -495,29 +523,10 @@ func (i *ModuleInstaller) installLocalModule(ctx context.Context, req *configs.M
 // public hashicorp/go-version API.
 var versionRegexp = regexp.MustCompile(version.VersionRegexpRaw)
 
-func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *configs.ModuleRequest, key string, instPath string, addr addrs.ModuleSourceRegistry, manifest modsdir.Manifest, hooks ModuleInstallHooks, fetcher *getmodules.PackageFetcher) (*configs.Module, *version.Version, hcl.Diagnostics) {
+// selectRegistryModuleVersion asks the registry for the available versions of
+// the module and returns the newest one that satisfies the call's constraint.
+func (i *ModuleInstaller) selectRegistryModuleVersion(ctx context.Context, req *configs.ModuleRequest, key string, addr addrs.ModuleSourceRegistry, span trace.Span) (*version.Version, hcl.Diagnostics) {
 	var diags hcl.Diagnostics
-
-	ctx, span := tracing.Tracer().Start(ctx, "Install Registry Module", tracing.SpanAttributes(
-		traceattrs.OpenTofuModuleCallName(req.Name),
-		traceattrs.OpenTofuModuleSource(req.SourceAddr.String()),
-		traceattrs.OpenTofuModuleVersion(req.VersionConstraint.String()),
-	))
-	defer span.End()
-
-	if i.reg == nil || fetcher == nil {
-		// Only local package sources are available when we have no registry
-		// client or no fetcher, since both would be needed for successful install.
-		// (This special situation is primarily for use in tests.)
-		diags = diags.Append(&hcl.Diagnostic{
-			Severity: hcl.DiagError,
-			Summary:  "Registry-style module sources not supported",
-			Detail:   "Only local module sources are supported in this context.",
-			Subject:  req.CallRange.Ptr(),
-		})
-		tracing.SetSpanError(span, diags)
-		return nil, nil, diags
-	}
 
 	hostname := addr.Package.Host
 	reg := i.reg
@@ -564,7 +573,7 @@ func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *config
 				})
 			}
 			tracing.SetSpanError(span, diags)
-			return nil, nil, diags
+			return nil, diags
 		}
 		i.registryPackageVersions[packageAddr] = resp
 	}
@@ -582,7 +591,7 @@ func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *config
 			Detail:   fmt.Sprintf("The registry at %s returned an invalid response when OpenTofu requested available versions for module %q (%s:%d).", hostname, req.Name, req.CallRange.Filename, req.CallRange.Start.Line),
 			Subject:  req.CallRange.Ptr(),
 		})
-		return nil, nil, diags
+		return nil, diags
 	}
 
 	modMeta := resp.Modules[0]
@@ -714,7 +723,7 @@ func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *config
 			Subject:  req.CallRange.Ptr(),
 		})
 		tracing.SetSpanError(span, diags)
-		return nil, nil, diags
+		return nil, diags
 	}
 
 	if latestMatch == nil {
@@ -725,7 +734,54 @@ func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *config
 			Subject:  req.CallRange.Ptr(),
 		})
 		tracing.SetSpanError(span, diags)
+		return nil, diags
+	}
+
+	return latestMatch, diags
+}
+
+func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *configs.ModuleRequest, key string, instPath string, addr addrs.ModuleSourceRegistry, manifest modsdir.Manifest, hooks ModuleInstallHooks, fetcher *getmodules.PackageFetcher) (*configs.Module, *version.Version, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+
+	ctx, span := tracing.Tracer().Start(ctx, "Install Registry Module", tracing.SpanAttributes(
+		traceattrs.OpenTofuModuleCallName(req.Name),
+		traceattrs.OpenTofuModuleSource(req.SourceAddr.String()),
+		traceattrs.OpenTofuModuleVersion(req.VersionConstraint.String()),
+	))
+	defer span.End()
+
+	if i.reg == nil || fetcher == nil {
+		// Only local package sources are available when we have no registry
+		// client or no fetcher, since both would be needed for successful install.
+		// (This special situation is primarily for use in tests.)
+		diags = diags.Append(&hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  "Registry-style module sources not supported",
+			Detail:   "Only local module sources are supported in this context.",
+			Subject:  req.CallRange.Ptr(),
+		})
+		tracing.SetSpanError(span, diags)
 		return nil, nil, diags
+	}
+
+	hostname := addr.Package.Host
+	reg := i.reg
+	packageAddr := addr.Package
+
+	var latestMatch *version.Version
+	lockedVersion := i.usableLockedVersion(key, req)
+	if lockedVersion != nil {
+		// PoC: the lock file already selected a version, so the registry is
+		// not asked for its version list; only for the location of this one.
+		log.Printf("[TRACE] ModuleInstaller: %s using locked version %s", key, lockedVersion)
+		latestMatch = lockedVersion
+	} else {
+		var selDiags hcl.Diagnostics
+		latestMatch, selDiags = i.selectRegistryModuleVersion(ctx, req, key, addr, span)
+		diags = diags.Extend(selDiags)
+		if latestMatch == nil {
+			return nil, nil, diags
+		}
 	}
 
 	// Report up to the caller that we're about to start downloading.
@@ -809,6 +865,23 @@ func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *config
 	}
 
 	log.Printf("[TRACE] ModuleInstaller: %s %q was downloaded to %s", key, packageLocation.UILabel(), modDir)
+
+	// PoC: verify against, or record in, the dependency lock file, before
+	// any module code is loaded.
+	hashPackage := func() (string, error) { return getmodules.PackageHash(instPath) }
+	if ind, ok := packageLocation.(registry.PackageLocationIndirect); ok {
+		// Hash the package as originally fetched, not this call's directory,
+		// which may be a copy that lacks dot files.
+		packageAddrStr := ind.SourceAddr.Package.String()
+		hashPackage = func() (string, error) { return fetcher.FetchedPackageHash(packageAddrStr) }
+	}
+	if lockDiags := i.lockInstalledPackage(key, req, latestMatch, lockedVersion != nil, hashPackage); len(lockDiags) != 0 {
+		diags = diags.Extend(lockDiags)
+		if lockDiags.HasErrors() {
+			_ = os.RemoveAll(instPath)
+			return nil, nil, diags
+		}
+	}
 
 	// Finally we are ready to try actually loading the module.
 	mod, mDiags := i.loader.LoadConfigDir(modDir)

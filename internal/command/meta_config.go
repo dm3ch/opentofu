@@ -284,6 +284,10 @@ func (m *Meta) installModules(ctx context.Context, rootDir, testsDir string, upg
 		inst.ConfigInstance = m.StaticConfigInstance
 	}
 
+	if m.moduleLocks != nil {
+		inst.SetLocks(m.moduleLocks, m.moduleLocksReadOnly)
+	}
+
 	call, vDiags := m.rootModuleCall(ctx, rootDir)
 	diags = diags.Append(vDiags)
 	if diags.HasErrors() {

@@ -100,6 +100,14 @@ func (f *PackageFetcher) FetchPackage(ctx context.Context, instDir string, packa
 	return nil
 }
 
+// FetchedPackageHash returns the "h1:" hash (see [PackageHash]) of a package
+// previously fetched with [PackageFetcher.FetchPackage], computed from the
+// package as it was originally fetched. Module calls that share a package
+// address therefore share one hash, whatever order they were installed in.
+func (f *PackageFetcher) FetchedPackageHash(packageAddr string) (string, error) {
+	return f.getter.fetchedPackageHash(packageAddr)
+}
+
 // PackageFetcherEnvironment is an interface used with [NewPackageFetcher]
 // to allow the caller to define how the package fetcher should interact
 // with the rest of OpenTofu and with OpenTofu's execution environment.
