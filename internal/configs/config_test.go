@@ -690,6 +690,122 @@ func TestVerifyDependencySelections(t *testing.T) {
 	}
 }
 
+func TestVerifyDependencySelections_modules(t *testing.T) {
+	registrySource := func(addr string) addrs.ModuleSource {
+		t.Helper()
+		src, err := addrs.ParseModuleSource(addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return src
+	}
+	constraint := func(s string) VersionConstraint {
+		t.Helper()
+		c, err := version.NewConstraint(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return VersionConstraint{Required: c}
+	}
+
+	// root -> "net" (registry, ~> 1.0, installed 1.1.0) -> "sub" (registry, installed 2.0.0)
+	//      -> "local" (local path)
+	// "net" and "sub" are the module calls that can have lock entries.
+	const (
+		netSource = "registry.opentofu.org/acme/net/aws"
+		subSource = "registry.opentofu.org/acme/sub/aws"
+	)
+	root := &Config{Module: &Module{ModuleCalls: map[string]*ModuleCall{
+		"net":   {Name: "net", Version: constraint("~> 1.0")},
+		"local": {Name: "local"},
+	}}}
+	root.Root = root
+	net := &Config{
+		Root: root, Parent: root, Path: addrs.Module{"net"},
+		SourceAddr: registrySource("acme/net/aws"), Version: version.Must(version.NewVersion("1.1.0")),
+		Module: &Module{ModuleCalls: map[string]*ModuleCall{"sub": {Name: "sub", Version: constraint(">= 2.0")}}},
+	}
+	sub := &Config{
+		Root: root, Parent: net, Path: addrs.Module{"net", "sub"},
+		SourceAddr: registrySource("acme/sub/aws"), Version: version.Must(version.NewVersion("2.0.0")),
+		Module: &Module{},
+	}
+	local := &Config{Root: root, Parent: root, Path: addrs.Module{"local"}, SourceAddr: addrs.ModuleSourceLocal("./local"), Module: &Module{}}
+	net.Children = map[string]*Config{"sub": sub}
+	root.Children = map[string]*Config{"net": net, "local": local}
+
+	tests := map[string]struct {
+		PrepareLocks func(*depsfile.Locks)
+		WantErrs     []string
+	}{
+		"no module locks at all": {
+			func(*depsfile.Locks) {},
+			nil, // a configuration that has not been through a locking "tofu init" is not an error
+		},
+		"matching locks": {
+			func(locks *depsfile.Locks) {
+				locks.SetModule("net", netSource, "~> 1.0", "1.1.0", nil)
+				locks.SetModule("net.sub", subSource, "", "2.0.0", nil)
+			},
+			nil,
+		},
+		"lock entries for calls that are not registry modules are ignored": {
+			func(locks *depsfile.Locks) {
+				locks.SetModule("local", netSource, "", "9.9.9", nil)
+				locks.SetModule("not.in.config", netSource, "", "9.9.9", nil)
+			},
+			nil,
+		},
+		"a different version is installed than the lock selects": {
+			func(locks *depsfile.Locks) {
+				locks.SetModule("net", netSource, "~> 1.0", "1.0.5", nil)
+			},
+			[]string{`module net: version 1.1.0 is installed but the lock file selects 1.0.5`},
+		},
+		"locked version no longer satisfies the constraint": {
+			func(locks *depsfile.Locks) {
+				locks.SetModule("net", netSource, "~> 1.0", "2.0.0", nil)
+			},
+			[]string{`module net: locked version selection 2.0.0 doesn't match the version constraints "~> 1.0"`},
+		},
+		"source differs from the configuration": {
+			func(locks *depsfile.Locks) {
+				locks.SetModule("net", "registry.opentofu.org/other/net/aws", "~> 1.0", "1.1.0", nil)
+			},
+			[]string{`module net: the lock file records source "registry.opentofu.org/other/net/aws" but the configuration uses "registry.opentofu.org/acme/net/aws"`},
+		},
+		"nested module checked by its full path": {
+			func(locks *depsfile.Locks) {
+				locks.SetModule("net", netSource, "~> 1.0", "1.1.0", nil)
+				locks.SetModule("net.sub", subSource, "", "1.9.0", nil)
+			},
+			[]string{`module net.sub: locked version selection 1.9.0 doesn't match the version constraints ">= 2.0"`},
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			locks := depsfile.NewLocks()
+			test.PrepareLocks(locks)
+
+			var got []string
+			for _, err := range root.VerifyDependencySelections(locks) {
+				got = append(got, err.Error())
+			}
+			if diff := cmp.Diff(test.WantErrs, got); diff != "" {
+				t.Errorf("wrong errors\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("nil locks", func(t *testing.T) {
+		// Old tests call this without locks, which must keep working.
+		if got := root.verifyModuleSelections(nil); got != nil {
+			t.Errorf("unexpected errors: %v", got)
+		}
+	})
+}
+
 func TestConfigProviderForConfigAddr(t *testing.T) {
 	cfg, diags := testModuleConfigFromDir(t.Context(), "testdata/valid-modules/providers-fqns")
 	assertNoDiagnostics(t, diags)
