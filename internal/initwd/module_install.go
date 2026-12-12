@@ -32,6 +32,7 @@ import (
 	"github.com/opentofu/opentofu/internal/tfdiags"
 	"github.com/opentofu/opentofu/internal/tracing"
 	"github.com/opentofu/opentofu/internal/tracing/traceattrs"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type ModuleInstaller struct {
@@ -495,29 +496,10 @@ func (i *ModuleInstaller) installLocalModule(ctx context.Context, req *configs.M
 // public hashicorp/go-version API.
 var versionRegexp = regexp.MustCompile(version.VersionRegexpRaw)
 
-func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *configs.ModuleRequest, key string, instPath string, addr addrs.ModuleSourceRegistry, manifest modsdir.Manifest, hooks ModuleInstallHooks, fetcher *getmodules.PackageFetcher) (*configs.Module, *version.Version, hcl.Diagnostics) {
+// selectRegistryModuleVersion asks the registry for the available versions of
+// the module and returns the newest one that satisfies the call's constraint.
+func (i *ModuleInstaller) selectRegistryModuleVersion(ctx context.Context, req *configs.ModuleRequest, key string, addr addrs.ModuleSourceRegistry, span trace.Span) (*version.Version, hcl.Diagnostics) {
 	var diags hcl.Diagnostics
-
-	ctx, span := tracing.Tracer().Start(ctx, "Install Registry Module", tracing.SpanAttributes(
-		traceattrs.OpenTofuModuleCallName(req.Name),
-		traceattrs.OpenTofuModuleSource(req.SourceAddr.String()),
-		traceattrs.OpenTofuModuleVersion(req.VersionConstraint.String()),
-	))
-	defer span.End()
-
-	if i.reg == nil || fetcher == nil {
-		// Only local package sources are available when we have no registry
-		// client or no fetcher, since both would be needed for successful install.
-		// (This special situation is primarily for use in tests.)
-		diags = diags.Append(&hcl.Diagnostic{
-			Severity: hcl.DiagError,
-			Summary:  "Registry-style module sources not supported",
-			Detail:   "Only local module sources are supported in this context.",
-			Subject:  req.CallRange.Ptr(),
-		})
-		tracing.SetSpanError(span, diags)
-		return nil, nil, diags
-	}
 
 	hostname := addr.Package.Host
 	reg := i.reg
@@ -564,7 +546,7 @@ func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *config
 				})
 			}
 			tracing.SetSpanError(span, diags)
-			return nil, nil, diags
+			return nil, diags
 		}
 		i.registryPackageVersions[packageAddr] = resp
 	}
@@ -582,7 +564,7 @@ func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *config
 			Detail:   fmt.Sprintf("The registry at %s returned an invalid response when OpenTofu requested available versions for module %q (%s:%d).", hostname, req.Name, req.CallRange.Filename, req.CallRange.Start.Line),
 			Subject:  req.CallRange.Ptr(),
 		})
-		return nil, nil, diags
+		return nil, diags
 	}
 
 	modMeta := resp.Modules[0]
@@ -714,7 +696,7 @@ func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *config
 			Subject:  req.CallRange.Ptr(),
 		})
 		tracing.SetSpanError(span, diags)
-		return nil, nil, diags
+		return nil, diags
 	}
 
 	if latestMatch == nil {
@@ -725,6 +707,43 @@ func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *config
 			Subject:  req.CallRange.Ptr(),
 		})
 		tracing.SetSpanError(span, diags)
+		return nil, diags
+	}
+
+	return latestMatch, diags
+}
+
+func (i *ModuleInstaller) installRegistryModule(ctx context.Context, req *configs.ModuleRequest, key string, instPath string, addr addrs.ModuleSourceRegistry, manifest modsdir.Manifest, hooks ModuleInstallHooks, fetcher *getmodules.PackageFetcher) (*configs.Module, *version.Version, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+
+	ctx, span := tracing.Tracer().Start(ctx, "Install Registry Module", tracing.SpanAttributes(
+		traceattrs.OpenTofuModuleCallName(req.Name),
+		traceattrs.OpenTofuModuleSource(req.SourceAddr.String()),
+		traceattrs.OpenTofuModuleVersion(req.VersionConstraint.String()),
+	))
+	defer span.End()
+
+	if i.reg == nil || fetcher == nil {
+		// Only local package sources are available when we have no registry
+		// client or no fetcher, since both would be needed for successful install.
+		// (This special situation is primarily for use in tests.)
+		diags = diags.Append(&hcl.Diagnostic{
+			Severity: hcl.DiagError,
+			Summary:  "Registry-style module sources not supported",
+			Detail:   "Only local module sources are supported in this context.",
+			Subject:  req.CallRange.Ptr(),
+		})
+		tracing.SetSpanError(span, diags)
+		return nil, nil, diags
+	}
+
+	hostname := addr.Package.Host
+	reg := i.reg
+	packageAddr := addr.Package
+
+	latestMatch, selDiags := i.selectRegistryModuleVersion(ctx, req, key, addr, span)
+	diags = diags.Extend(selDiags)
+	if latestMatch == nil {
 		return nil, nil, diags
 	}
 
