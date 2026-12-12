@@ -7,10 +7,14 @@ package getproviders
 
 import (
 	"maps"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/opentofu/opentofu/internal/collections"
+	"golang.org/x/mod/sumdb/dirhash"
 )
 
 func TestParseHash(t *testing.T) {
@@ -334,4 +338,78 @@ func TestEmptyPackageHashV1(t *testing.T) {
 	if realHash != emptyPackageHashV1 {
 		t.Errorf("emptyPackageHashV1 does not match freshly-calculated hash of empty package\nemptyPackageHashV1: %s\ncalculated result:  %s", emptyPackageHashV1, realHash)
 	}
+}
+
+func TestDirHashV1(t *testing.T) {
+	write := func(t *testing.T, dir string, files map[string]string) {
+		t.Helper()
+		for name, content := range files {
+			p := filepath.Join(dir, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	dir := t.TempDir()
+	write(t, dir, map[string]string{
+		"main.tf":       "x",
+		"sub/a.tf":      "y",
+		".git/HEAD":     "ref",
+		"sub/.git/conf": "nested",
+	})
+
+	t.Run("without skip it matches the Go module cache hash", func(t *testing.T) {
+		got, err := DirHashV1(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := dirhash.HashDir(dir, "", dirhash.Hash1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("wrong hash\ngot:  %s\nwant: %s", got, want)
+		}
+		if !got.HasScheme(HashScheme1) {
+			t.Errorf("wrong scheme in %s", got)
+		}
+	})
+
+	t.Run("it matches PackageHashV1 for a local directory", func(t *testing.T) {
+		got, err := DirHashV1(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := PackageHashV1(PackageLocalDir(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("wrong hash\ngot:  %s\nwant: %s", got, want)
+		}
+	})
+
+	t.Run("skipped files do not contribute", func(t *testing.T) {
+		skipTop := func(rel string) bool { return strings.HasPrefix(rel, ".git/") }
+		clean := t.TempDir()
+		write(t, clean, map[string]string{"main.tf": "x", "sub/a.tf": "y", "sub/.git/conf": "nested"})
+
+		got, err := DirHashV1(dir, skipTop)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := DirHashV1(clean, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("a skipped file changed the hash\ngot:  %s\nwant: %s", got, want)
+		}
+		if all, _ := DirHashV1(dir, nil); all == got {
+			t.Errorf("skipping files should change the hash")
+		}
+	})
 }

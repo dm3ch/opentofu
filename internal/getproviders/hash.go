@@ -421,10 +421,7 @@ func PackageHashV1(loc PackageLocation) (Hash, error) {
 			return "", err
 		}
 
-		// The dirhash.HashDir result is already in our expected h1:...
-		// format, so we can just convert directly to Hash.
-		s, err := dirhash.HashDir(packageDir, "", dirhash.Hash1)
-		return Hash(s), err
+		return DirHashV1(packageDir, nil)
 
 	case PackageLocalArchive:
 		archivePath, err := filepath.EvalSymlinks(string(loc))
@@ -440,6 +437,37 @@ func PackageHashV1(loc PackageLocation) (Hash, error) {
 	default:
 		return "", fmt.Errorf("cannot hash package at %s", loc.String())
 	}
+}
+
+// DirHashV1 returns the HashScheme1 hash of the files under the given
+// directory. It is what [PackageHashV1] uses for unpacked provider packages,
+// and is exported so that other kinds of package, such as module packages, can
+// use the same hash scheme.
+//
+// If skip is not nil then it is called with the slash-separated path of each
+// file relative to dir, and files for which it returns true are left out of
+// the hash. Providers never skip anything, so for the same directory
+// content the result is identical to what the Go module cache's "h1:" hash
+// produces. The directory itself is used as given, without dereferencing
+// symlinks.
+func DirHashV1(dir string, skip func(relPath string) bool) (Hash, error) {
+	files, err := dirhash.DirFiles(dir, "")
+	if err != nil {
+		return "", err
+	}
+	if skip != nil {
+		kept := files[:0]
+		for _, name := range files {
+			if !skip(name) {
+				kept = append(kept, name)
+			}
+		}
+		files = kept
+	}
+	s, err := dirhash.Hash1(files, func(name string) (io.ReadCloser, error) {
+		return os.Open(filepath.Join(dir, filepath.FromSlash(name)))
+	})
+	return Hash(s), err
 }
 
 // Hash computes a hash of the contents of the package at the location
