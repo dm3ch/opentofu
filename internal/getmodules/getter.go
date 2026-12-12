@@ -129,6 +129,16 @@ type reusingGetter struct {
 	previousInstallsMu sync.Mutex        // must hold while interacting with previousInstalls
 }
 
+// firstInstallDir returns the directory that packageAddr was originally
+// fetched into, if it has been fetched. Later installs of the same package are
+// copies of it made with copy.CopyDir, which skips dot files.
+func (g *reusingGetter) firstInstallDir(packageAddr string) (string, bool) {
+	g.previousInstallsMu.Lock()
+	defer g.previousInstallsMu.Unlock()
+	dir, ok := g.previousInstalls[packageAddr]
+	return dir, ok
+}
+
 func newReusingGetter(getters map[string]getter.Getter) *reusingGetter {
 	return &reusingGetter{
 		getters: getters,

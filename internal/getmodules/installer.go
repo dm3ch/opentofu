@@ -100,6 +100,19 @@ func (f *PackageFetcher) FetchPackage(ctx context.Context, instDir string, packa
 	return nil
 }
 
+// FirstInstallDir returns the directory that the package at packageAddr was
+// originally fetched into by [PackageFetcher.FetchPackage], if it was fetched
+// by this PackageFetcher.
+//
+// When several callers ask for the same package, only the first fetch goes to
+// the package source. The others are made by copying the first directory, and
+// the copies leave out every file and directory whose name starts with a dot.
+// A caller that needs to identify the package itself, rather than its own copy,
+// should therefore look at this directory.
+func (f *PackageFetcher) FirstInstallDir(packageAddr string) (string, bool) {
+	return f.getter.firstInstallDir(packageAddr)
+}
+
 // PackageFetcherEnvironment is an interface used with [NewPackageFetcher]
 // to allow the caller to define how the package fetcher should interact
 // with the rest of OpenTofu and with OpenTofu's execution environment.
